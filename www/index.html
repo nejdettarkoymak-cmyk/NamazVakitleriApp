@@ -2091,6 +2091,35 @@
          * =====================================================================
          */
         const STATIC_INDEX_URL = 'data/index.json';
+const REMOTE_DATA_BASE = 'https://raw.githubusercontent.com/nejdettarkoymak-cmyk/NamazVakitleriApp/main/www/';
+
+async function fetchJsonWithTimeout(url, opts, timeoutMs = 4500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const res = await fetch(url, { ...(opts || {}), signal: ctrl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
+    try {
+        return await fetchJsonWithTimeout(REMOTE_DATA_BASE + relPath, { cache: 'no-cache' }, 4500);
+    } catch (remoteErr) {
+        if (fallbackCacheKey) {
+            try {
+                const cached = JSON.parse(localStorage.getItem(fallbackCacheKey) || 'null');
+                if (cached) return cached;
+            } catch (e) {}
+        }
+        const localRes = await fetch(relPath, { cache: 'default' });
+        if (!localRes.ok) throw new Error('HTTP ' + localRes.status);
+        return await localRes.json();
+    }
+}
         const DIYANET_API_BASE = 'https://ezanvakti.emushaf.net';
         const diyanetMemCache = {};
         const staticState = {
@@ -2422,9 +2451,7 @@
             staticState.indexStatus = 'loading';
             staticState.indexPromise = (async () => {
                 try {
-                    const res = await fetch(STATIC_INDEX_URL, { cache: 'no-cache' });
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                    const data = await res.json();
+                    const data = await fetchRemoteOrLocalJson(STATIC_INDEX_URL, 'nv_static_index_v1');
                     if (data && Array.isArray(data.konumlar)) {
                         hydrateStaticIndex(data);
                         try { localStorage.setItem('nv_static_index_v1', JSON.stringify(data)); } catch (e) {}
@@ -2478,9 +2505,7 @@
             try {
                 const filePath = entry.dosya || `data/sehirler/${entry.slug}.json`;
                 const url = version ? `${filePath}?v=${encodeURIComponent(version)}` : filePath;
-                const res = await fetch(url, { cache: 'default' });
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                const data = await res.json();
+                const data = await fetchRemoteOrLocalJson(url, null);
                 if (data && (data.diyanet || data.turkiyeTakvimi)) {
                     staticState.cityData[entry.slug] = data;
                     writeStaticCityToStorage(entry.slug, data);
