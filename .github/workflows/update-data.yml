@@ -1,0 +1,31 @@
+﻿name: Namaz Vakitleri Otomatik Guncelleme
+
+on:
+  schedule:
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Vakit verilerini guncelle
+        run: python vakit_indir_final.py --otomatik
+
+      - name: Degisiklikleri kaydet ve gonder
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add www/data
+          git diff --staged --quiet || (git commit -m "Otomatik vakit verisi guncellemesi" && git push)
