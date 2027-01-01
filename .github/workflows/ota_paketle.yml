@@ -1,0 +1,47 @@
+name: OTA Web Paketi Olustur
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'www/index.html'
+      - 'www/style.css'
+      - 'www/*.js'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ota-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repoyu cek
+        uses: actions/checkout@v4
+
+      - name: www dosyalarini zip paketine donustur
+        run: |
+          mkdir -p ota
+          rm -f ota/www-bundle.zip
+          (cd www && zip -r ../ota/www-bundle.zip . -x "data/sehirler/*" "*.DS_Store")
+          VER=$(date -u +"%Y.%m.%d-%H%M")
+          cat <<EOF > ota/version.json
+          {
+            "version": "${VER}",
+            "url": "https://raw.githubusercontent.com/${{ github.repository }}/main/ota/www-bundle.zip",
+            "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+          cat ota/version.json
+
+      - name: OTA paketini repoya kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ota/www-bundle.zip ota/version.json
+          if git diff --cached --quiet; then
+            echo "Degisiklik yok."
+          else
+            git commit -m "OTA paketi guncellendi [skip ci]"
+            git push
+          fi
