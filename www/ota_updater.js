@@ -49,7 +49,10 @@
 
     function setSummary(text) {
         const el = document.getElementById('profOtaSummaryText');
-        if (el) el.textContent = text;
+        if (el) {
+            el.textContent = text;
+            el.title = text;
+        }
     }
 
     function setBtnState(label, disabled) {
@@ -91,18 +94,18 @@
         }
     }
 
-    async function refreshVersionLabel() {
+    async function refreshVersionLabel(updateUi = true) {
         const OP = getOtaPlugin();
         if (!OP || typeof OP.getCurrentVersion !== 'function') {
-            setSummary('Kurulu sürüm: APK (Dahili) • Kontrol için dokun');
+            if (updateUi) setSummary('Sürüm: APK (Dahili)');
             return 'bundled';
         }
         try {
             const info = await OP.getCurrentVersion();
             const ver = (info && info.version) ? String(info.version).trim() : 'bundled';
-            setSummary(ver === 'bundled'
-                ? 'Kurulu sürüm: APK (Dahili) • Kontrol için dokun'
-                : `Kurulu sürüm: v${ver} • Kontrol için dokun`);
+            if (updateUi) {
+                setSummary(`Sürüm: ${formatLocalLabel(ver)}`);
+            }
             return ver;
         } catch (e) {
             return 'bundled';
@@ -119,7 +122,7 @@
         isApplying = true;
         setBtnState('İndiriliyor...', true);
         const targetVer = String(remote.version).trim();
-        setSummary(`v${targetVer} indiriliyor ve uygulanıyor...`);
+        setSummary(`v${targetVer} indiriliyor...`);
         if (typeof onStatus === 'function') {
             onStatus(`v${targetVer} indiriliyor, lütfen bekleyin...`);
         }
@@ -136,7 +139,7 @@
             });
 
             // Başarılı olursa Android WebView yeni klasörden kendiliğinden yeniden yüklenir
-            setSummary(`✓ v${targetVer} yüklendi, yenileniyor...`);
+            setSummary(`✓ v${targetVer} yüklendi`);
             if (typeof onStatus === 'function') {
                 onStatus(`✓ v${targetVer} yüklendi, uygulama yenileniyor...`);
             }
@@ -331,17 +334,17 @@
         let shouldRetry = false;
 
         try {
-            localVer = await refreshVersionLabel();
+            localVer = await refreshVersionLabel(false);
             const remote = await fetchVersionJson(STARTUP_TIMEOUT_MS);
             if (!remote || !remote.version || !remote.url) return;
 
             const remoteVer = String(remote.version).trim();
             if (remoteVer === localVer) {
-                setSummary(`Kurulu sürüm: ${formatLocalLabel(localVer)} • Güncel`);
+                setSummary(`✓ Güncel • ${formatLocalLabel(localVer)}`);
                 return;
             }
 
-            setSummary(`Yeni sürüm hazır: v${remoteVer} • Güncellemek için dokun`);
+            setSummary(`Yeni: v${remoteVer} • Dokun`);
 
             try {
                 if (sessionStorage.getItem('ota_dismissed_ver') === remoteVer) {
@@ -358,7 +361,7 @@
                     ? 'zaman aşımı'
                     : (err && err.message ? err.message : 'bağlantı hatası');
                 // Toast/popup çıkarmaz; sadece Profil ekranındaki özet satırında sebebini gösterir.
-                setSummary(`Kurulu sürüm: ${formatLocalLabel(localVer)} • Oto kontrol: ${msg}`);
+                setSummary(`Oto kontrol: ${msg}`);
             }
         } finally {
             isChecking = false;
@@ -373,10 +376,10 @@
         if (isChecking || isApplying) return;
         isChecking = true;
         setBtnState('Kontrol...', true);
-        setSummary('GitHub güncellemeleri kontrol ediliyor...');
+        setSummary('Kontrol ediliyor...');
 
         try {
-            const localVer = await refreshVersionLabel();
+            const localVer = await refreshVersionLabel(false);
             const remote = await fetchVersionJson(MANUAL_TIMEOUT_MS);
             if (!remote || !remote.version || !remote.url) {
                 throw new Error('Geçersiz version.json içeriği');
@@ -384,13 +387,13 @@
 
             const remoteVer = String(remote.version).trim();
             if (remoteVer === localVer) {
-                setSummary(`Güncel (v${localVer}) • Değişiklik yok`);
-                toast(`✓ Uygulamanız zaten en güncel sürümde (v${localVer}).`);
+                setSummary(`✓ Güncel • ${formatLocalLabel(localVer)}`);
+                toast(`✓ Uygulamanız zaten en güncel sürümde (${formatLocalLabel(localVer)}).`);
                 return;
             }
 
             if (!canApplyNativeOta()) {
-                setSummary(`Yeni sürüm hazır: v${remoteVer} (Telefonda tek tıkla iner)`);
+                setSummary(`Yeni: v${remoteVer} (Android)`);
                 toast(`📦 Yeni sürüm bulundu (v${remoteVer}). Android uygulamada otomatik indirilir.`);
                 return;
             }
@@ -411,7 +414,7 @@
 
     function init(bridgeObj) {
         bridge = bridgeObj;
-        refreshVersionLabel();
+        refreshVersionLabel(true);
 
         const btn = document.getElementById('profCheckOtaBtn');
         if (btn) {
