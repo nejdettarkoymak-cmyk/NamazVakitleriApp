@@ -2736,6 +2736,28 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             return { year, month, day, hour, minute, second, secOfDay, dateStr, tomorrowStr, offsetHours: 3, tzLabel: 'UTC+3', ianaTz: 'Europe/Istanbul', localDateObj };
         }
 
+        const GEO_COORDS_CACHE_KEY = 'nv_geo_coords_v1';
+
+        function readGeoCoordsCache() {
+            try {
+                const raw = localStorage.getItem(GEO_COORDS_CACHE_KEY);
+                const parsed = raw ? JSON.parse(raw) : {};
+                return (parsed && typeof parsed === 'object') ? parsed : {};
+            } catch (e) { return {}; }
+        }
+
+        function saveGeoCoordsToCache(slug, lat, lon) {
+            if (!slug || typeof lat !== 'number' || typeof lon !== 'number') return;
+            try {
+                const map = readGeoCoordsCache();
+                map[slug] = {
+                    lat: Math.round(lat * 10000) / 10000,
+                    lon: Math.round(lon * 10000) / 10000
+                };
+                localStorage.setItem(GEO_COORDS_CACHE_KEY, JSON.stringify(map));
+            } catch (e) {}
+        }
+
         function matchStaticEntry(city) {
             if (!city || !staticState.index || !Array.isArray(staticState.index.konumlar)) return null;
             const bySlug = staticState.bySlug;
@@ -2744,6 +2766,12 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             const nameSlug = slugifyTr(city.name || '');
             const provRaw = (city.sub || '').split(',')[0] || '';
             const provSlug = slugifyTr(provRaw);
+
+            // İl + ilçe birlikte varsa önce bileşik slug'ı dene (aynı adlı ilçe/il çakışmasını önler)
+            if (provSlug && nameSlug && provSlug !== nameSlug) {
+                const comboSlug = slugifyTr(`${provRaw} ${city.name}`);
+                if (bySlug[comboSlug]) return bySlug[comboSlug];
+            }
 
             if (nameSlug && bySlug[nameSlug]) return bySlug[nameSlug];
 
@@ -2766,29 +2794,72 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             return null;
         }
 
-        function findBuiltinCoordsForCatalogItem(item) {
+        function findBuiltinCoordsForCatalogItem(item, geoCache) {
             const slug = item.slug || '';
             const adNorm = normalizeTr(item.ad || '');
             const ilNorm = normalizeTr(item.il || '');
-            const districtName = (item.ad || '').includes(' - ')
+            const isDistrict = (item.ad || '').includes(' - ');
+            const districtName = isDistrict
                 ? item.ad.split(' - ').slice(1).join(' - ').trim()
                 : (item.ad || '');
             const distNorm = normalizeTr(districtName);
 
-            // 1) Birebir slug / il+ilçe / ad eşleşmesi
-            let match = BUILTIN_CITIES.find(c => {
+            // İl merkezinin referans bilgisi (temkin ve yedek koordinat için)
+            const provRef = ilNorm
+                ? BUILTIN_CITIES.find(c => normalizeTr(c.name) === ilNorm) || null
+                : null;
+
+            // 1) index.json içinde doğrudan koordinat varsa en yüksek öncelik
+            if (typeof item.lat === 'number' && typeof item.lon === 'number'
+                && !Number.isNaN(item.lat) && !Number.isNaN(item.lon)) {
+                return {
+                    lat: item.lat,
+                    lon: item.lon,
+                    temkin: provRef ? provRef.temkin : (Math.abs(item.lat) > 39.5 ? 11 : 10),
+                    diyanetId: item.diyanetId || null,
+                    hasOwnCoords: true
+                };
+            }
+
+            // 2) BUILTIN_CITIES içinde birebir slug / il+ilçe / ad eşleşmesi
+            const exact = BUILTIN_CITIES.find(c => {
                 const cSlug = slugifyTr(c.name);
                 const cProv = (c.sub || '').split(',')[0] || '';
                 const combo = slugifyTr(`${cProv} ${c.name}`);
                 return cSlug === slug || combo === slug || normalizeTr(c.name) === adNorm
                     || (normalizeTr(c.name) === distNorm && (!ilNorm || normalizeTr(cProv) === ilNorm));
             });
-            if (match) return match;
+            if (exact) {
+                return {
+                    lat: exact.lat,
+                    lon: exact.lon,
+                    temkin: exact.temkin,
+                    diyanetId: exact.diyanetId || null,
+                    hasOwnCoords: true
+                };
+            }
 
-            // 2) İl merkezinin koordinatlarına düş
-            if (ilNorm) {
-                match = BUILTIN_CITIES.find(c => normalizeTr(c.name) === ilNorm);
-                if (match) return match;
+            // 3) Daha önce GPS ile keşfedilip önbelleğe kaydedilmiş ilçe koordinatı
+            const cached = geoCache && slug ? geoCache[slug] : null;
+            if (cached && typeof cached.lat === 'number' && typeof cached.lon === 'number') {
+                return {
+                    lat: cached.lat,
+                    lon: cached.lon,
+                    temkin: provRef ? provRef.temkin : (Math.abs(cached.lat) > 39.5 ? 11 : 10),
+                    diyanetId: null,
+                    hasOwnCoords: true
+                };
+            }
+
+            // 4) Yedek: İl merkezinin koordinatı (hasOwnCoords: false -> çevrimdışı GPS'te il merkezini ezmez)
+            if (provRef) {
+                return {
+                    lat: provRef.lat,
+                    lon: provRef.lon,
+                    temkin: provRef.temkin,
+                    diyanetId: null,
+                    hasOwnCoords: !isDistrict
+                };
             }
             return null;
         }
@@ -2798,10 +2869,11 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
                 staticState.catalogCities = [];
                 return;
             }
+            const geoCache = readGeoCoordsCache();
             const list = [];
             for (const item of staticState.index.konumlar) {
                 if (!item || !item.slug) continue;
-                const ref = findBuiltinCoordsForCatalogItem(item);
+                const ref = findBuiltinCoordsForCatalogItem(item, geoCache);
                 const isDistrict = (item.ad || '').includes(' - ');
                 const displayName = isDistrict
                     ? item.ad.split(' - ').slice(1).join(' - ').trim()
@@ -2816,7 +2888,9 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
                     ianaTz: 'Europe/Istanbul',
                     temkin: ref ? ref.temkin : 10,
                     diyanetId: item.diyanetId || (ref ? ref.diyanetId : null) || null,
-                    staticSlug: item.slug
+                    staticSlug: item.slug,
+                    isProvinceCenter: !isDistrict,
+                    hasOwnCoords: !!(ref && ref.hasOwnCoords)
                 });
             }
             list.sort((a, b) => a.name.localeCompare(b.name, 'tr'));
@@ -2825,11 +2899,14 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
 
         function getSelectableCities() {
             if (staticState.catalogCities.length > 0) return staticState.catalogCities;
-            // data/index.json henüz yüklenmediyse 81 il + Karacabey + Salihli yedek listesi
-            const allowedDistricts = new Set(['karacabey', 'salihli']);
-            return BUILTIN_CITIES.filter(c => {
+            // data/index.json henüz yüklenmediyse 81 il + tanımlı ilçeler yedek listesi
+            return BUILTIN_CITIES.map(c => {
                 const prov = (c.sub || '').split(',')[0] || '';
-                return normalizeTr(c.name) === normalizeTr(prov) || allowedDistricts.has(normalizeTr(c.name));
+                return {
+                    ...c,
+                    isProvinceCenter: normalizeTr(c.name) === normalizeTr(prov),
+                    hasOwnCoords: true
+                };
             });
         }
 
@@ -2845,14 +2922,23 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
 
         function findNearestDataCity(lat, lon) {
             const pool = getSelectableCities();
+            const coordPool = pool.filter(c => c.hasOwnCoords || c.isProvinceCenter);
+            const searchPool = coordPool.length > 0 ? coordPool : pool;
+
             let bestCity = null;
             let bestDist = Infinity;
-            for (const c of pool) {
+            for (const c of searchPool) {
                 if (typeof c.lat !== 'number' || typeof c.lon !== 'number') continue;
                 const d = haversineKm(lat, lon, c.lat, c.lon);
-                if (d < bestDist) {
+                if (d < bestDist - 0.05) {
                     bestDist = d;
                     bestCity = c;
+                } else if (Math.abs(d - bestDist) <= 0.05 && bestCity) {
+                    // Eşit koordinatta il merkezini, yedek koordinatlı ilçenin önüne koy
+                    if (c.isProvinceCenter && !bestCity.isProvinceCenter) {
+                        bestDist = d;
+                        bestCity = c;
+                    }
                 }
             }
             return bestCity ? { city: bestCity, distKm: bestDist } : null;
@@ -4638,8 +4724,10 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             const gFmt = new Intl.DateTimeFormat('tr-TR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
             document.getElementById('homeDateText').textContent = gFmt.format(now);
             document.getElementById('homeLocationTitle').textContent = city.name;
+            const provLabel = ((city.sub || '').split(',')[0] || '').trim();
+            const showProv = provLabel && normalizeTr(provLabel) !== normalizeTr(city.name);
             document.getElementById('homeLocationSub').textContent =
-                `${Math.abs(city.lat).toFixed(2)}°${city.lat >= 0 ? 'K' : 'G'}, ${Math.abs(city.lon).toFixed(2)}°${city.lon >= 0 ? 'D' : 'B'} • Temkin: ${city.temkin || 10} dk`;
+                `${showProv ? provLabel + ' • ' : ''}${Math.abs(city.lat).toFixed(2)}°${city.lat >= 0 ? 'K' : 'G'}, ${Math.abs(city.lon).toFixed(2)}°${city.lon >= 0 ? 'D' : 'B'} • Temkin: ${city.temkin || 10} dk`;
 
             const calcToday = calculateAllTimesSec(city, todayStr);
             const calcTomorrow = calculateAllTimesSec(city, tomorrowStr);
@@ -5765,6 +5853,216 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             });
         }
 
+        const TR_LOCATION_ALIASES = {
+            afyon: ['afyonkarahisar'],
+            afyonkarahisar: ['afyon'],
+            icel: ['mersin'],
+            mersin: ['icel'],
+            maras: ['kahramanmaras'],
+            kahramanmaras: ['maras'],
+            urfa: ['sanliurfa'],
+            sanliurfa: ['urfa'],
+            antep: ['gaziantep'],
+            gaziantep: ['antep'],
+            antakya: ['hatay'],
+            hatay: ['antakya'],
+            izmit: ['kocaeli'],
+            kocaeli: ['izmit'],
+            adapazari: ['sakarya'],
+            sakarya: ['adapazari'],
+            '19mayis': ['ondokuzmayis', '19 mayis'],
+            ondokuzmayis: ['19mayis', '19 mayis'],
+            marmaraereglisi: ['mereglisi', 'marmaraeregli'],
+            mereglisi: ['marmaraereglisi', 'marmaraeregli'],
+            egirdir: ['egridir'],
+            egridir: ['egirdir'],
+            dogubayazit: ['dogubeyazit'],
+            dogubeyazit: ['dogubayazit'],
+            kahramankazan: ['kazan'],
+            kazan: ['kahramankazan'],
+            mustafakemalpasa: ['mkemalpasa'],
+            mkemalpasa: ['mustafakemalpasa'],
+            kucukcekmece: ['kcekmece'],
+            kcekmece: ['kucukcekmece'],
+            buyukcekmece: ['bcekmece'],
+            bcekmece: ['buyukcekmece'],
+            sultanhani: ['sultanhan'],
+            sultanhan: ['sultanhani'],
+            eyupsultan: ['eyup'],
+            eyup: ['eyupsultan'],
+            sarkikaraagac: ['karaagac']
+        };
+
+        function cleanGeoAdminName(raw) {
+            let s = normalizeTr(raw || '');
+            if (!s) return '';
+            s = s.replace(/\b(buyuksehir|belediyesi|merkez ilcesi|ilcesi|ilce|ili|province|district|municipality|county|subdistrict|mahallesi|mah|koyu|koy|turkiye|turkey)\b/g, ' ');
+            s = s.replace(/\s+/g, ' ').trim();
+            return s;
+        }
+
+        function compactKey(str) {
+            return normalizeTr(str || '').replace(/\s+/g, '');
+        }
+
+        function expandLocationKeys(raw) {
+            const out = new Set();
+            const add = (val) => {
+                const c = compactKey(val);
+                if (!c) return;
+                out.add(c);
+                const aliases = TR_LOCATION_ALIASES[c];
+                if (aliases) aliases.forEach(a => out.add(compactKey(a)));
+            };
+            const base = cleanGeoAdminName(raw);
+            if (!base) return out;
+            add(base);
+            // "bilecik merkez" -> "bilecik"
+            const noMerkez = base.replace(/\bmerkez\b/g, ' ').replace(/\s+/g, ' ').trim();
+            if (noMerkez && noMerkez !== base) add(noMerkez);
+            return out;
+        }
+
+        function matchCatalogByProvinceAndDistrict(provHints, distHints) {
+            const pool = getSelectableCities();
+            if (!pool || pool.length === 0) return null;
+
+            const provKeySet = new Set();
+            (provHints || []).forEach(p => {
+                expandLocationKeys(p).forEach(k => provKeySet.add(k));
+            });
+
+            // 1) İli eşleşen tüm kayıtları filtrele (il merkezi + tüm ilçeleri)
+            let provItems = [];
+            if (provKeySet.size > 0) {
+                provItems = pool.filter(c => {
+                    const cProv = (c.sub || '').split(',')[0] || '';
+                    const cProvKeys = expandLocationKeys(cProv);
+                    for (const k of cProvKeys) {
+                        if (provKeySet.has(k)) return true;
+                    }
+                    return false;
+                });
+            }
+
+            const orderedDistrictCandidates = [];
+            const seenDistRaw = new Set();
+            (distHints || []).forEach(d => {
+                const cleaned = cleanGeoAdminName(d);
+                if (!cleaned || seenDistRaw.has(cleaned)) return;
+                seenDistRaw.add(cleaned);
+                orderedDistrictCandidates.push(cleaned);
+            });
+
+            // 2) İl içinde birebir ilçe eşleşmesi (en yüksek doğruluk)
+            if (provItems.length > 0 && orderedDistrictCandidates.length > 0) {
+                const provDistricts = provItems.filter(c => !c.isProvinceCenter);
+                for (const dCand of orderedDistrictCandidates) {
+                    if (dCand === 'merkez') continue;
+                    const dKeys = expandLocationKeys(dCand);
+                    const exactDist = provDistricts.find(c => {
+                        const cKeys = expandLocationKeys(c.name);
+                        for (const k of cKeys) {
+                            if (dKeys.has(k)) return true;
+                        }
+                        return false;
+                    });
+                    if (exactDist) {
+                        return { city: exactDist, matchType: 'district' };
+                    }
+                }
+            }
+
+            // 3) İl bilgisi dönmediyse Türkiye genelinde tekil (benzersiz) ilçe eşleşmesi
+            if (provItems.length === 0 && orderedDistrictCandidates.length > 0) {
+                const allDistricts = pool.filter(c => !c.isProvinceCenter);
+                for (const dCand of orderedDistrictCandidates) {
+                    if (dCand === 'merkez' || dCand.length < 3) continue;
+                    const dKeys = expandLocationKeys(dCand);
+                    const matches = allDistricts.filter(c => {
+                        const cKeys = expandLocationKeys(c.name);
+                        for (const k of cKeys) {
+                            if (dKeys.has(k)) return true;
+                        }
+                        return false;
+                    });
+                    if (matches.length === 1) {
+                        return { city: matches[0], matchType: 'district' };
+                    }
+                }
+            }
+
+            // 4) İlçe eşleşmediyse (ör. il merkezindeyse veya büyükşehir merkez ilçesiyse) il merkezini döndür
+            if (provItems.length > 0) {
+                const center = provItems.find(c => c.isProvinceCenter) || provItems[0];
+                if (center) return { city: center, matchType: 'province' };
+            }
+
+            return null;
+        }
+
+        async function reverseGeocodeTurkeyDistrict(lat, lon) {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+
+            // 1. Kaynak: BigDataCloud (ücretsiz, CORS açık, hızlı istemci ters-coğrafi kodlama)
+            try {
+                const bdcUrl = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}&localityLanguage=tr`;
+                const data = await fetchJsonWithTimeout(bdcUrl, { cache: 'no-store' }, 3500);
+                if (data && typeof data === 'object') {
+                    const provHints = [];
+                    const distHints = [];
+                    if (data.principalSubdivision) provHints.push(data.principalSubdivision);
+
+                    const admins = (data.localityInfo && Array.isArray(data.localityInfo.administrative))
+                        ? data.localityInfo.administrative
+                        : [];
+                    // Türkiye'de adminLevel 4 = İl, adminLevel 6 = İlçe, 7-8 = Belde/Semt
+                    admins.filter(a => a && a.adminLevel === 4 && a.name).forEach(a => provHints.push(a.name));
+                    admins.filter(a => a && a.adminLevel === 6 && a.name).forEach(a => distHints.push(a.name));
+                    admins.filter(a => a && (a.adminLevel === 7 || a.adminLevel === 8) && a.name).forEach(a => distHints.push(a.name));
+                    if (data.locality) distHints.push(data.locality);
+                    if (data.city) distHints.push(data.city);
+
+                    const matched = matchCatalogByProvinceAndDistrict(provHints, distHints);
+                    if (matched && matched.matchType === 'district') return matched;
+                    // İl merkezindeyse il eşleşmesini yedek tut; gerekirse Nominatim ile ilçe teyidi yap
+                    if (matched && matched.matchType === 'province') {
+                        try {
+                            const nomMatched = await reverseGeocodeViaNominatim(lat, lon);
+                            if (nomMatched && nomMatched.matchType === 'district') return nomMatched;
+                        } catch (e) {}
+                        return matched;
+                    }
+                }
+            } catch (e) {}
+
+            // 2. Kaynak (Yedek): OpenStreetMap Nominatim
+            try {
+                const nomMatched = await reverseGeocodeViaNominatim(lat, lon);
+                if (nomMatched) return nomMatched;
+            } catch (e) {}
+
+            return null;
+        }
+
+        async function reverseGeocodeViaNominatim(lat, lon) {
+            const nomUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&accept-language=tr&zoom=10`;
+            const data = await fetchJsonWithTimeout(nomUrl, { cache: 'no-store' }, 3500);
+            if (!data || !data.address) return null;
+            const addr = data.address;
+            const provHints = [addr.province, addr.state].filter(Boolean);
+            const distHints = [
+                addr.town,
+                addr.county,
+                addr.city_district,
+                addr.district,
+                addr.municipality,
+                addr.suburb,
+                addr.city
+            ].filter(Boolean);
+            return matchCatalogByProvinceAndDistrict(provHints, distHints);
+        }
+
         async function locateByGPS() {
             const btnText = document.getElementById('gpsBtnText');
             if (btnText) btnText.textContent = 'Bulunuyor...';
@@ -5772,15 +6070,55 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
             const applyCoords = async (lat, lon) => {
                 const inBounds = (lat >= 35.5 && lat <= 42.5 && lon >= 25.2 && lon <= 45.2);
                 await loadStaticIndex();
+
+                if (!inBounds) {
+                    if (btnText) btnText.textContent = 'Konumum';
+                    showToast('Konumunuz Türkiye sınırları dışında; kayıtlı bir Türkiye il/ilçesi seçiniz.');
+                    return;
+                }
+
+                // 1) Öncelikli: GPS koordinatından il + ilçe tespiti (tüm ~970 ilçe)
+                const geoMatch = await reverseGeocodeTurkeyDistrict(lat, lon);
+                if (geoMatch && geoMatch.city) {
+                    if (btnText) btnText.textContent = 'Konumum';
+                    const matched = geoMatch.city;
+                    const finalCity = { ...matched };
+
+                    // İlçenin kendi koordinatı yoksa gerçek GPS koordinatını kaydet (çevrimdışı GPS, simülatör ve seferîlik için)
+                    if (!matched.hasOwnCoords && matched.staticSlug) {
+                        finalCity.lat = Math.round(lat * 10000) / 10000;
+                        finalCity.lon = Math.round(lon * 10000) / 10000;
+                        finalCity.hasOwnCoords = true;
+                        saveGeoCoordsToCache(matched.staticSlug, finalCity.lat, finalCity.lon);
+                        matched.lat = finalCity.lat;
+                        matched.lon = finalCity.lon;
+                        matched.hasOwnCoords = true;
+                    }
+
+                    const provName = ((finalCity.sub || '').split(',')[0] || '').trim();
+                    const locLabel = (provName && normalizeTr(provName) !== normalizeTr(finalCity.name))
+                        ? `${finalCity.name} (${provName})`
+                        : finalCity.name;
+                    selectCity(finalCity, {
+                        customToast: `📍 Konumunuz bulundu: ${locLabel}`
+                    });
+                    return;
+                }
+
+                // 2) Çevrimdışı / yedek: Bilinen il ve ilçe koordinatlarına göre en yakın konum
                 const nearest = findNearestDataCity(lat, lon);
                 if (btnText) btnText.textContent = 'Konumum';
-                if (!inBounds || !nearest || nearest.distKm > 250) {
-                    showToast('Konumunuz Türkiye sınırları dışında; kayıtlı bir Türkiye şehri seçiniz.');
+                if (!nearest || nearest.distKm > 250) {
+                    showToast('Konumunuz Türkiye sınırları dışında; kayıtlı bir Türkiye il/ilçesi seçiniz.');
                     return;
                 }
                 const distLabel = nearest.distKm < 1 ? '<1 km' : `~${Math.round(nearest.distKm)} km`;
+                const provName = ((nearest.city.sub || '').split(',')[0] || '').trim();
+                const locLabel = (provName && normalizeTr(provName) !== normalizeTr(nearest.city.name))
+                    ? `${nearest.city.name} (${provName})`
+                    : nearest.city.name;
                 selectCity(nearest.city, {
-                    customToast: `📍 Konumunuza en yakın kayıtlı şehir seçildi: ${nearest.city.name} (${distLabel})`
+                    customToast: `📍 En yakın kayıtlı konum seçildi: ${locLabel} (${distLabel})`
                 });
             };
 
@@ -5826,7 +6164,7 @@ async function fetchRemoteOrLocalJson(relPath, fallbackCacheKey) {
                 (pos) => { applyCoords(pos.coords.latitude, pos.coords.longitude); },
                 () => {
                     if (btnText) btnText.textContent = 'Konumum';
-                    showToast('Konum izni alınamadı. Şehrinizi listeden seçebilirsiniz.');
+                    showToast('Konum izni alınamadı. İl veya ilçenizi listeden seçebilirsiniz.');
                 },
                 { enableHighAccuracy: true, timeout: 10000 }
             );
