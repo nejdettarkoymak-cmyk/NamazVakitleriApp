@@ -4,23 +4,27 @@
     /**
      * =========================================================================
      * NAMAZ VAKİTLERİ — GITHUB ÜZERİNDEN UYGULAMA İÇİ GÜNCELLEME (OTA) MODÜLÜ
-     * 1) Uygulama açıldığında arka planda sessizce GitHub'daki ota/version.json
-     *    dosyasını kontrol eder; yeni sürüm varsa kullanıcıya uyarı penceresi gösterir.
+     * 1) Uygulama açıldığında (ve arka plandan uzun süre sonra dönüldüğünde)
+     *    arka planda sessizce GitHub'daki ota/version.json dosyasını kontrol eder;
+     *    yeni sürüm varsa kullanıcıya uyarı penceresi gösterir.
      * 2) Profil ekranındaki "Güncellemeleri Kontrol Et" butonuna basıldığında
      *    manuel kontrol yapar ve yeni sürümü 1-2 saniyede indirip uygular.
      * =========================================================================
      */
 
     const REMOTE_OTA_BASE = 'https://raw.githubusercontent.com/nejdettarkoymak-cmyk/NamazVakitleriApp/main/ota/';
-    const STARTUP_CHECK_DELAY_MS = 2500;
-    const STARTUP_TIMEOUT_MS = 6000;
-    const MANUAL_TIMEOUT_MS = 8000;
+    const STARTUP_CHECK_DELAY_MS = 3000;
+    const STARTUP_RETRY_DELAY_MS = 4000;
+    const STARTUP_TIMEOUT_MS = 12000;
+    const MANUAL_TIMEOUT_MS = 12000;
+    const RESUME_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
     const MODAL_ID = 'otaAutoUpdateModal';
 
     let bridge = null;
     let isChecking = false;
     let isApplying = false;
     let startupScheduled = false;
+    let lastAutoCheckAt = 0;
 
     function getOtaPlugin() {
         return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.OtaUpdater) || null;
@@ -53,6 +57,10 @@
         const btn = document.getElementById('profCheckOtaBtn');
         if (badge) badge.textContent = label;
         if (btn) btn.disabled = !!disabled;
+    }
+
+    function formatLocalLabel(localVer) {
+        return localVer === 'bundled' ? 'APK (Dahili)' : `v${localVer}`;
     }
 
     function isDarkThemeActive() {
@@ -212,7 +220,7 @@
         ].join(';');
 
         const desc = document.createElement('div');
-        const currentTxt = localVer === 'bundled' ? 'Dahili APK' : `v${localVer}`;
+        const currentTxt = formatLocalLabel(localVer);
         desc.textContent = `Uygulamanın yeni bir sürümü hazır (${currentTxt} → v${targetVer}). En güncel özellikler için lütfen uygulamayı güncelleyin.`;
         desc.style.cssText = [
             `color:${textColor}`,
@@ -312,19 +320,26 @@
         }
     }
 
-    async function checkForUpdatesSilentlyOnStartup() {
+    async function checkForUpdatesSilentlyOnStartup(attempt) {
+        const tryNo = attempt || 1;
         if (isChecking || isApplying) return;
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
         if (!canApplyNativeOta()) return;
 
         isChecking = true;
+        lastAutoCheckAt = Date.now();
+        let localVer = 'bundled';
+        let shouldRetry = false;
+
         try {
-            const localVer = await refreshVersionLabel();
+            localVer = await refreshVersionLabel();
             const remote = await fetchVersionJson(STARTUP_TIMEOUT_MS);
             if (!remote || !remote.version || !remote.url) return;
 
             const remoteVer = String(remote.version).trim();
-            if (remoteVer === localVer) return;
+            if (remoteVer === localVer) {
+                setSummary(`Kurulu sürüm: ${formatLocalLabel(localVer)} • Güncel`);
+                return;
+            }
 
             setSummary(`Yeni sürüm hazır: v${remoteVer} • Güncellemek için dokun`);
 
@@ -336,9 +351,21 @@
 
             showUpdatePromptModal(remote, localVer);
         } catch (err) {
-            // Açılış kontrolü sessizdir; internet yoksa veya zaman aşımı olursa kullanıcıyı rahatsız etmez.
+            if (tryNo < 2) {
+                shouldRetry = true;
+            } else {
+                const msg = (err && err.name === 'AbortError')
+                    ? 'zaman aşımı'
+                    : (err && err.message ? err.message : 'bağlantı hatası');
+                // Toast/popup çıkarmaz; sadece Profil ekranındaki özet satırında sebebini gösterir.
+                setSummary(`Kurulu sürüm: ${formatLocalLabel(localVer)} • Oto kontrol: ${msg}`);
+            }
         } finally {
             isChecking = false;
+        }
+
+        if (shouldRetry) {
+            setTimeout(() => checkForUpdatesSilentlyOnStartup(tryNo + 1), STARTUP_RETRY_DELAY_MS);
         }
     }
 
@@ -393,7 +420,17 @@
 
         if (!startupScheduled) {
             startupScheduled = true;
-            setTimeout(checkForUpdatesSilentlyOnStartup, STARTUP_CHECK_DELAY_MS);
+            setTimeout(() => checkForUpdatesSilentlyOnStartup(1), STARTUP_CHECK_DELAY_MS);
+
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible' && !isChecking && !isApplying) {
+                        if (Date.now() - lastAutoCheckAt >= RESUME_CHECK_COOLDOWN_MS) {
+                            setTimeout(() => checkForUpdatesSilentlyOnStartup(1), 1500);
+                        }
+                    }
+                });
+            }
         }
     }
 
